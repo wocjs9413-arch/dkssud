@@ -36,10 +36,12 @@ import {
   BookOpen,
   RotateCcw,
   Gamepad2,
+  Coffee,
 } from 'lucide-react';
 import StreamsGame from '@/app/components/StreamsGame';
 import AuctionGame from '@/app/components/AuctionGame';
 import NumberIslandGame from '@/app/components/NumberIslandGame';
+import MafiaGame from '@/app/components/MafiaGame';
 
 
 // ─── 타입 정의 ───────────────────────────────────────────────
@@ -717,7 +719,7 @@ export default function Home() {
   const [activeUnitId, setActiveUnitId] = useState<string>('mid1_unit1');
 
   // 뷰 모드: 'main' | 'home' | 'quiz' | 'result' | 'leaderboard' | 'game'
-  const [viewMode, setViewMode] = useState<'main' | 'home' | 'quiz' | 'result' | 'leaderboard' | 'game'>('main');
+  const [viewMode, setViewMode] = useState<'main' | 'home' | 'quiz' | 'result' | 'leaderboard' | 'game' | 'break'>('main');
 
 
   // 현재 사용자
@@ -995,11 +997,11 @@ export default function Home() {
                 key={grade.id}
                 onClick={() => handleGradeChange(grade.id)}
                 className={`px-5 py-2 rounded-full text-base font-bold transition-all duration-200 ${
-                  viewMode !== 'main' && viewMode !== 'game' && activeGradeId === grade.id
+                  viewMode !== 'main' && viewMode !== 'game' && viewMode !== 'break' && activeGradeId === grade.id
                     ? 'text-white scale-105 shadow-lg'
                     : 'text-[#8E9BAE] hover:text-[#4B5563]'
                 }`}
-                style={viewMode !== 'main' && viewMode !== 'game' && activeGradeId === grade.id ? { backgroundColor: grade.bgColor, boxShadow: `0 4px 15px ${grade.shadowColor}` } : {}}
+                style={viewMode !== 'main' && viewMode !== 'game' && viewMode !== 'break' && activeGradeId === grade.id ? { backgroundColor: grade.bgColor, boxShadow: `0 4px 15px ${grade.shadowColor}` } : {}}
               >
                 {grade.name}
               </button>
@@ -1014,6 +1016,17 @@ export default function Home() {
             >
               <Gamepad2 className="w-4 h-4" />
               게임
+            </button>
+            <button
+              onClick={() => setViewMode('break')}
+              className={`px-5 py-2 rounded-full text-base font-bold transition-all duration-200 flex items-center gap-1.5 ${
+                viewMode === 'break'
+                  ? 'bg-gradient-to-r from-slate-700 to-indigo-700 text-white scale-105 shadow-lg'
+                  : 'text-indigo-700 bg-indigo-50 hover:bg-indigo-100'
+              }`}
+            >
+              <Coffee className="w-4 h-4" />
+              쉬는시간
             </button>
           </nav>
 
@@ -1052,8 +1065,8 @@ export default function Home() {
           </div>
         </div>
 
-        {/* ── 단원 탭 (viewMode가 main, game이 아닐 때 표시) ── */}
-        {viewMode !== 'main' && viewMode !== 'game' && (
+        {/* ── 단원 탭 (viewMode가 main, game, break가 아닐 때 표시) ── */}
+        {viewMode !== 'main' && viewMode !== 'game' && viewMode !== 'break' && (
 
           <div className="flex items-center gap-2 flex-wrap justify-center border-t pt-3 border-gray-100">
             {activeGrade.units.map((unit) => (
@@ -1541,6 +1554,11 @@ export default function Home() {
                 />
               )}
             </div>
+          )}
+
+          {/* ── 쉬는시간 탭 (viewMode === 'break') ── */}
+          {viewMode === 'break' && (
+            <MafiaGame currentUser={currentUser} />
           )}
         </div>
       </main>

@@ -3,9 +3,7 @@
 import { useState, useEffect, useRef } from 'react';
 import {
   createMafiaRoomAction,
-  getOpenMafiaRoomsAction,
   joinMafiaRoomAction,
-  getMafiaRoomAction,
   leaveMafiaRoomAction,
   startMafiaGameAction,
   submitMafiaNightAction,
@@ -75,9 +73,22 @@ export default function MafiaGame({ currentUser }: MafiaGameProps) {
   const [showRuleModal, setShowRuleModal] = useState(false);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [guestId, setGuestId] = useState<string>('guest_pending');
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const lastMutationAtRef = useRef<number>(0);
   const isAdmin = currentUser?.student_id === '10000';
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      let saved = localStorage.getItem('mafia_guest_id');
+      if (!saved) {
+        saved = `guest_${Math.floor(1000 + Math.random() * 9000)}`;
+        localStorage.setItem('mafia_guest_id', saved);
+      }
+      setGuestId(saved);
+    }
+  }, []);
 
   useEffect(() => {
     if (currentUser?.name && !nicknameInput) {
@@ -85,29 +96,22 @@ export default function MafiaGame({ currentUser }: MafiaGameProps) {
     }
   }, [currentUser, nicknameInput]);
 
-  const getParticipantId = () => {
-    if (currentUser) return currentUser.student_id;
-    if (typeof window !== 'undefined') {
-      let saved = localStorage.getItem('mafia_guest_id');
-      if (!saved) {
-        saved = `guest_${Math.floor(1000 + Math.random() * 9000)}`;
-        localStorage.setItem('mafia_guest_id', saved);
-      }
-      return saved;
-    }
-    return 'guest_0000';
-  };
+  const myId = currentUser ? currentUser.student_id : guestId;
 
-  const myId = getParticipantId();
-
-  // 열려있는 방 목록 불러오기
+  // 열려있는 방 목록 불러오기 (Route Handler로 비차단 조회)
   const fetchOpenRooms = async () => {
     setLoadingOpenRooms(true);
-    const res = await getOpenMafiaRoomsAction();
-    if (res.success && res.rooms) {
-      setOpenRooms(res.rooms);
+    try {
+      const res = await fetch('/api/game-poll?game=mafia_open', { cache: 'no-store' });
+      const json = await res.json();
+      if (json.success && json.rooms) {
+        setOpenRooms(json.rooms);
+      }
+    } catch {
+      // ignore transient network error
+    } finally {
+      setLoadingOpenRooms(false);
     }
-    setLoadingOpenRooms(false);
   };
 
   useEffect(() => {
@@ -116,22 +120,46 @@ export default function MafiaGame({ currentUser }: MafiaGameProps) {
     }
   }, [currentRoom]);
 
-  // 1초 주기 방 상태 실시간 동기화
+  // 실시간 방 상태 동기화 (Route Handler + 순차 setTimeout -> 버튼 클릭 Server Action을 절대 막지 않음)
   useEffect(() => {
-    if (!currentRoom?.room_code) return;
+    if (!currentRoom?.room_code || myId === 'guest_pending') return;
+
+    let cancelled = false;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    const roomCode = currentRoom.room_code;
 
     const poll = async () => {
-      const res = await getMafiaRoomAction(currentRoom.room_code, myId);
-      if (res.success && res.room) {
-        setCurrentRoom(res.room);
-        setClockOffsetMs(res.room.serverNow - Date.now());
-      } else if (!res.success && res.error?.includes('존재하지')) {
-        setCurrentRoom(null);
+      const reqStartedAt = Date.now();
+      try {
+        const res = await fetch(
+          `/api/game-poll?game=mafia&code=${encodeURIComponent(roomCode)}&playerId=${encodeURIComponent(myId)}`,
+          { cache: 'no-store' }
+        );
+        const json = await res.json();
+        if (cancelled) return;
+        if (json.success && json.room) {
+          // 직전 버튼 조작 응답보다 오래된 폴링 결과는 덮어쓰지 않음
+          if (reqStartedAt >= lastMutationAtRef.current) {
+            setCurrentRoom(json.room);
+            setClockOffsetMs(json.room.serverNow - Date.now());
+          }
+        } else if (!json.success && json.error?.includes('존재하지')) {
+          setCurrentRoom(null);
+        }
+      } catch {
+        // ignore transient polling error
+      } finally {
+        if (!cancelled) {
+          timerId = setTimeout(poll, 1200);
+        }
       }
     };
 
-    const interval = setInterval(poll, 1000);
-    return () => clearInterval(interval);
+    timerId = setTimeout(poll, 1200);
+    return () => {
+      cancelled = true;
+      if (timerId) clearTimeout(timerId);
+    };
   }, [currentRoom?.room_code, myId]);
 
   // 단계 남은 시간 타이머
@@ -158,8 +186,15 @@ export default function MafiaGame({ currentUser }: MafiaGameProps) {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [currentRoom?.chats.length]);
 
+  const applyMutationRoom = (room: MafiaRoomPublic) => {
+    lastMutationAtRef.current = Date.now();
+    setCurrentRoom(room);
+    setClockOffsetMs(room.serverNow - Date.now());
+  };
+
   // 방 만들기 (생성자가 1순위 방장이 됨)
   const handleCreateRoom = async () => {
+    if (myId === 'guest_pending') return;
     const nickname = nicknameInput.trim() || currentUser?.name || '';
     if (!nickname) {
       setErrorMsg('방 생성 전 사용할 닉네임(이름)을 입력해 주세요!');
@@ -167,17 +202,23 @@ export default function MafiaGame({ currentUser }: MafiaGameProps) {
     }
     setLoading(true);
     setErrorMsg('');
-    const res = await createMafiaRoomAction(myId, nickname, discussSeconds);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-    } else {
-      setErrorMsg(res.error || '방 생성에 실패했습니다.');
+    try {
+      const res = await createMafiaRoomAction(myId, nickname, discussSeconds);
+      if (res.success && res.room) {
+        applyMutationRoom(res.room);
+      } else {
+        setErrorMsg(res.error || '방 생성에 실패했습니다.');
+      }
+    } catch {
+      setErrorMsg('방 생성 요청 중 네트워크 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 방 입장하기
   const handleJoinRoom = async (targetCode?: string) => {
+    if (myId === 'guest_pending') return;
     const code = (targetCode ?? roomCodeInput).trim();
     if (!code) {
       setErrorMsg('방 코드 4자리를 입력해 주세요.');
@@ -191,32 +232,45 @@ export default function MafiaGame({ currentUser }: MafiaGameProps) {
 
     setLoading(true);
     setErrorMsg('');
-    const res = await joinMafiaRoomAction(code, myId, nickname);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-    } else {
-      setErrorMsg(res.error || '방 입장에 실패했습니다.');
+    try {
+      const res = await joinMafiaRoomAction(code, myId, nickname);
+      if (res.success && res.room) {
+        applyMutationRoom(res.room);
+      } else {
+        setErrorMsg(res.error || '방 입장에 실패했습니다.');
+      }
+    } catch {
+      setErrorMsg('방 입장 요청 중 네트워크 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 방 나가기 (남은 인원 중 가장 먼저 들어온 사람이 자동으로 새 방장 승계)
   const handleLeaveRoom = async () => {
     if (!currentRoom) return;
     setLoading(true);
-    await leaveMafiaRoomAction(currentRoom.id, myId);
-    setCurrentRoom(null);
-    setErrorMsg('');
-    setLoading(false);
+    try {
+      await leaveMafiaRoomAction(currentRoom.id, myId);
+      setCurrentRoom(null);
+      setErrorMsg('');
+    } catch {
+      setErrorMsg('방 나가기 처리 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   // 관리자 방 삭제
   const handleDeleteOpenRoom = async (roomId: string, code: string) => {
     if (!confirm(`방 코드 [ ${code} ] 마피아 방을 삭제하시겠습니까?`)) return;
     setLoading(true);
-    await deleteMafiaRoomAction(roomId, myId);
-    fetchOpenRooms();
-    setLoading(false);
+    try {
+      await deleteMafiaRoomAction(roomId, myId);
+      await fetchOpenRooms();
+    } finally {
+      setLoading(false);
+    }
   };
 
   // 방장: 게임 시작
@@ -224,13 +278,18 @@ export default function MafiaGame({ currentUser }: MafiaGameProps) {
     if (!currentRoom) return;
     setLoading(true);
     setErrorMsg('');
-    const res = await startMafiaGameAction(currentRoom.id, myId, discussSeconds);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-    } else {
-      setErrorMsg(res.error || '게임 시작 실패');
+    try {
+      const res = await startMafiaGameAction(currentRoom.id, myId, discussSeconds);
+      if (res.success && res.room) {
+        applyMutationRoom(res.room);
+      } else {
+        setErrorMsg(res.error || '게임 시작 실패');
+      }
+    } catch {
+      setErrorMsg('게임 시작 요청 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 밤 행동 선택
@@ -238,13 +297,18 @@ export default function MafiaGame({ currentUser }: MafiaGameProps) {
     if (!currentRoom) return;
     setLoading(true);
     setErrorMsg('');
-    const res = await submitMafiaNightAction(currentRoom.id, myId, targetStudentId);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-    } else {
-      setErrorMsg(res.error || '행동 선택 실패');
+    try {
+      const res = await submitMafiaNightAction(currentRoom.id, myId, targetStudentId);
+      if (res.success && res.room) {
+        applyMutationRoom(res.room);
+      } else {
+        setErrorMsg(res.error || '행동 선택 실패');
+      }
+    } catch {
+      setErrorMsg('밤 행동 처리 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 방장: 단계 넘기기
@@ -252,13 +316,18 @@ export default function MafiaGame({ currentUser }: MafiaGameProps) {
     if (!currentRoom) return;
     setLoading(true);
     setErrorMsg('');
-    const res = await advanceMafiaPhaseAction(currentRoom.id, myId);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-    } else {
-      setErrorMsg(res.error || '단계 진행 실패');
+    try {
+      const res = await advanceMafiaPhaseAction(currentRoom.id, myId);
+      if (res.success && res.room) {
+        applyMutationRoom(res.room);
+      } else {
+        setErrorMsg(res.error || '단계 진행 실패');
+      }
+    } catch {
+      setErrorMsg('단계 전환 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 낮 투표
@@ -266,13 +335,18 @@ export default function MafiaGame({ currentUser }: MafiaGameProps) {
     if (!currentRoom) return;
     setLoading(true);
     setErrorMsg('');
-    const res = await submitMafiaVoteAction(currentRoom.id, myId, targetId);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-    } else {
-      setErrorMsg(res.error || '투표 실패');
+    try {
+      const res = await submitMafiaVoteAction(currentRoom.id, myId, targetId);
+      if (res.success && res.room) {
+        applyMutationRoom(res.room);
+      } else {
+        setErrorMsg(res.error || '투표 실패');
+      }
+    } catch {
+      setErrorMsg('투표 요청 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 채팅 전송
@@ -281,11 +355,15 @@ export default function MafiaGame({ currentUser }: MafiaGameProps) {
     if (!currentRoom || !chatInput.trim()) return;
     const text = chatInput;
     setChatInput('');
-    const res = await sendMafiaChatAction(currentRoom.id, myId, text);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-    } else if (res.error) {
-      setErrorMsg(res.error);
+    try {
+      const res = await sendMafiaChatAction(currentRoom.id, myId, text);
+      if (res.success && res.room) {
+        applyMutationRoom(res.room);
+      } else if (res.error) {
+        setErrorMsg(res.error);
+      }
+    } catch {
+      setErrorMsg('채팅 전송 중 오류가 발생했습니다.');
     }
   };
 
@@ -293,13 +371,18 @@ export default function MafiaGame({ currentUser }: MafiaGameProps) {
   const handleResetToWaiting = async () => {
     if (!currentRoom) return;
     setLoading(true);
-    const res = await resetMafiaRoomAction(currentRoom.id, myId);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-    } else {
-      setErrorMsg(res.error || '리셋 실패');
+    try {
+      const res = await resetMafiaRoomAction(currentRoom.id, myId);
+      if (res.success && res.room) {
+        applyMutationRoom(res.room);
+      } else {
+        setErrorMsg(res.error || '리셋 실패');
+      }
+    } catch {
+      setErrorMsg('대기실 복귀 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   const me = currentRoom?.players.find((p) => p.student_id === myId) ?? null;

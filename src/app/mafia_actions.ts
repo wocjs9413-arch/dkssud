@@ -13,6 +13,8 @@ import {
   assignMafiaRoles,
 } from '@/app/mafia_constants';
 
+type SupabaseServerClient = Awaited<ReturnType<typeof createClient>>;
+
 export interface MafiaPoliceFinding {
   round: number;
   targetId: string;
@@ -52,7 +54,7 @@ export interface MafiaPlayerPublic {
   isAlive: boolean;
   nightActed: boolean;
   hasVoted: boolean;
-  voteTarget: string | null; // day_vote 종료 후 결과나 본인이 선택한 대상 확인용
+  voteTarget: string | null;
 }
 
 export interface MafiaRoomMetaInternal {
@@ -152,8 +154,7 @@ function makeChat(
   };
 }
 
-async function savePlayerState(player: MafiaPlayerInternal) {
-  const supabase = await createClient();
+async function savePlayerState(supabase: SupabaseServerClient, player: MafiaPlayerInternal) {
   const payload = {
     joinOrder: player.joinOrder,
     role: player.role,
@@ -163,7 +164,7 @@ async function savePlayerState(player: MafiaPlayerInternal) {
     voteTarget: player.voteTarget,
     policeFindings: player.policeFindings,
   };
-  await supabase
+  const { error } = await supabase
     .from('streams_players')
     .update({
       student_name: player.student_name,
@@ -172,51 +173,63 @@ async function savePlayerState(player: MafiaPlayerInternal) {
     })
     .eq('room_id', player.room_id)
     .eq('student_id', player.student_id);
+
+  if (error) {
+    console.error('savePlayerState error:', error);
+  }
 }
 
 async function saveRoomMeta(
+  supabase: SupabaseServerClient,
   roomId: string,
   meta: MafiaRoomMetaInternal,
   status?: 'waiting' | 'playing' | 'ended'
-) {
-  const supabase = await createClient();
-  const trimmedChats = meta.chats.slice(-80);
+): Promise<MafiaRoomMetaInternal> {
+  const trimmedMeta: MafiaRoomMetaInternal = {
+    ...meta,
+    chats: meta.chats.slice(-80),
+  };
   const payload: Record<string, unknown> = {
-    numbers: [{ ...meta, chats: trimmedChats }],
+    numbers: [trimmedMeta],
   };
   if (status) payload.status = status;
 
-  await supabase
+  const { error } = await supabase
     .from('streams_rooms')
     .update(payload)
     .eq('id', roomId)
     .eq('created_by', MAFIA_CREATOR_TAG);
+
+  if (error) {
+    console.error('saveRoomMeta error:', error);
+  }
+  return trimmedMeta;
 }
 
-async function loadRoomFull(roomId: string): Promise<{
+async function loadRoomFull(
+  supabase: SupabaseServerClient,
+  roomId: string
+): Promise<{
   roomRow: { id: string; room_code: string; status: string; created_at?: string; numbers: unknown };
   meta: MafiaRoomMetaInternal;
   players: MafiaPlayerInternal[];
 } | null> {
-  const supabase = await createClient();
-  const { data: roomRow, error } = await supabase
-    .from('streams_rooms')
-    .select('*')
-    .eq('id', roomId)
-    .eq('created_by', MAFIA_CREATOR_TAG)
-    .maybeSingle();
+  const [roomRes, playerRes] = await Promise.all([
+    supabase
+      .from('streams_rooms')
+      .select('*')
+      .eq('id', roomId)
+      .eq('created_by', MAFIA_CREATOR_TAG)
+      .maybeSingle(),
+    supabase.from('streams_players').select('*').eq('room_id', roomId),
+  ]);
 
-  if (error || !roomRow) return null;
+  if (roomRes.error || !roomRes.data) return null;
 
-  const { data: playerRows } = await supabase
-    .from('streams_players')
-    .select('*')
-    .eq('room_id', roomRow.id);
+  const players = sortByJoinOrder((playerRes.data || []).map(parsePlayerRow));
+  const meta = parseMeta(roomRes.data.numbers);
 
-  const players = sortByJoinOrder((playerRows || []).map(parsePlayerRow));
-  const meta = parseMeta(roomRow.numbers);
-
-  return { roomRow, meta, players };
+  return { roomRow: roomRes.data, meta, players };
 }
 
 function checkWinner(players: MafiaPlayerInternal[]): MafiaWinner {
@@ -262,7 +275,6 @@ function buildPublicRoom(
     };
   });
 
-  // 채팅 필터링: 마피아 전용 채팅은 마피아와 종료 후에만, 유령 채팅은 사망자와 종료 후에만 공개
   const visibleChats = meta.chats.filter((c) => {
     if (isEnded) return true;
     if (c.channel === 'mafia') return me?.role === 'mafia';
@@ -292,16 +304,16 @@ function buildPublicRoom(
   };
 }
 
-// 밤 행동 결과 정산 -> 낮 토론 또는 게임 종료로 전환
+// 밤 행동 결과 정산 -> 낮 토론 또는 게임 종료로 전환 (in-place 업데이트 + 병렬 저장)
 async function resolveNightPhase(
+  supabase: SupabaseServerClient,
   roomId: string,
   meta: MafiaRoomMetaInternal,
   players: MafiaPlayerInternal[]
-) {
+): Promise<{ nextMeta: MafiaRoomMetaInternal; nextStatus: 'playing' | 'ended' }> {
   const aliveMafia = players.filter((p) => p.isAlive && p.role === 'mafia' && p.nightTarget);
   const aliveDoctor = players.find((p) => p.isAlive && p.role === 'doctor' && p.nightTarget);
 
-  // 마피아 타겟 집계 (다수 마피아일 경우 최다 지목, 동률 시 첫 번째 선택)
   let killTargetId: string | null = null;
   if (aliveMafia.length > 0) {
     const counts: Record<string, number> = {};
@@ -312,6 +324,7 @@ async function resolveNightPhase(
   }
 
   const healedTargetId = aliveDoctor?.nightTarget ?? null;
+  const dirtyPlayers = new Set<MafiaPlayerInternal>();
   let announcement = '';
 
   if (killTargetId && killTargetId === healedTargetId) {
@@ -321,7 +334,7 @@ async function resolveNightPhase(
     const targetPlayer = players.find((p) => p.student_id === killTargetId);
     if (targetPlayer && targetPlayer.isAlive) {
       targetPlayer.isAlive = false;
-      await savePlayerState(targetPlayer);
+      dirtyPlayers.add(targetPlayer);
       announcement = `🌅 ${meta.round}일차 아침이 밝았습니다. 💀 간밤에 [${targetPlayer.student_name}] 님이 마피아에게 습격당해 사망했습니다.`;
     } else {
       announcement = `🌅 ${meta.round}일차 아침이 밝았습니다. 간밤에는 아무 일도 일어나지 않았습니다.`;
@@ -330,12 +343,11 @@ async function resolveNightPhase(
     announcement = `🌅 ${meta.round}일차 아침이 밝았습니다. 간밤에는 아무 일도 일어나지 않았습니다.`;
   }
 
-  // 밤 행동 초기화
   for (const p of players) {
     if (p.nightTarget !== null || p.nightActed) {
       p.nightTarget = null;
       p.nightActed = false;
-      await savePlayerState(p);
+      dirtyPlayers.add(p);
     }
   }
 
@@ -353,8 +365,11 @@ async function resolveNightPhase(
       lastAnnouncement: `${announcement} → ${winMsg}`,
       chats: [...meta.chats, makeChat('system', '사회자', `${announcement} ${winMsg}`, 'system')],
     };
-    await saveRoomMeta(roomId, nextMeta, 'ended');
-    return;
+    await Promise.all([
+      ...Array.from(dirtyPlayers).map((p) => savePlayerState(supabase, p)),
+      saveRoomMeta(supabase, roomId, nextMeta, 'ended'),
+    ]);
+    return { nextMeta: { ...nextMeta, chats: nextMeta.chats.slice(-80) }, nextStatus: 'ended' };
   }
 
   const discussEnd =
@@ -366,15 +381,21 @@ async function resolveNightPhase(
     lastAnnouncement: `${announcement} 이제 낮 토론 시간입니다!`,
     chats: [...meta.chats, makeChat('system', '사회자', announcement, 'system')],
   };
-  await saveRoomMeta(roomId, nextMeta, 'playing');
+
+  await Promise.all([
+    ...Array.from(dirtyPlayers).map((p) => savePlayerState(supabase, p)),
+    saveRoomMeta(supabase, roomId, nextMeta, 'playing'),
+  ]);
+  return { nextMeta: { ...nextMeta, chats: nextMeta.chats.slice(-80) }, nextStatus: 'playing' };
 }
 
-// 낮 투표 결과 정산 -> 다음 밤 또는 게임 종료로 전환
+// 낮 투표 결과 정산 -> 다음 밤 또는 게임 종료로 전환 (in-place 업데이트 + 병렬 저장)
 async function resolveVotePhase(
+  supabase: SupabaseServerClient,
   roomId: string,
   meta: MafiaRoomMetaInternal,
   players: MafiaPlayerInternal[]
-) {
+): Promise<{ nextMeta: MafiaRoomMetaInternal; nextStatus: 'playing' | 'ended' }> {
   const alivePlayers = players.filter((p) => p.isAlive);
   const tally: Record<string, number> = {};
 
@@ -385,6 +406,7 @@ async function resolveVotePhase(
   }
 
   const entries = Object.entries(tally).sort((a, b) => b[1] - a[1]);
+  const dirtyPlayers = new Set<MafiaPlayerInternal>();
   let announcement = '';
 
   if (entries.length === 0) {
@@ -397,16 +419,15 @@ async function resolveVotePhase(
     const executedPlayer = players.find((p) => p.student_id === executedId);
     if (executedPlayer) {
       executedPlayer.isAlive = false;
-      await savePlayerState(executedPlayer);
+      dirtyPlayers.add(executedPlayer);
       announcement = `⚖️ 투표 결과: [${executedPlayer.student_name}] 님이 ${votes}표로 처형되었습니다!`;
     }
   }
 
-  // 투표값 초기화
   for (const p of players) {
     if (p.voteTarget !== null) {
       p.voteTarget = null;
-      await savePlayerState(p);
+      dirtyPlayers.add(p);
     }
   }
 
@@ -424,8 +445,11 @@ async function resolveVotePhase(
       lastAnnouncement: `${announcement} → ${winMsg}`,
       chats: [...meta.chats, makeChat('system', '사회자', `${announcement} ${winMsg}`, 'system')],
     };
-    await saveRoomMeta(roomId, nextMeta, 'ended');
-    return;
+    await Promise.all([
+      ...Array.from(dirtyPlayers).map((p) => savePlayerState(supabase, p)),
+      saveRoomMeta(supabase, roomId, nextMeta, 'ended'),
+    ]);
+    return { nextMeta: { ...nextMeta, chats: nextMeta.chats.slice(-80) }, nextStatus: 'ended' };
   }
 
   const nextRound = meta.round + 1;
@@ -440,7 +464,12 @@ async function resolveVotePhase(
       makeChat('system', '사회자', `${announcement} 🌙 ${nextRound}일차 밤이 되었습니다.`, 'system'),
     ],
   };
-  await saveRoomMeta(roomId, nextMeta, 'playing');
+
+  await Promise.all([
+    ...Array.from(dirtyPlayers).map((p) => savePlayerState(supabase, p)),
+    saveRoomMeta(supabase, roomId, nextMeta, 'playing'),
+  ]);
+  return { nextMeta: { ...nextMeta, chats: nextMeta.chats.slice(-80) }, nextStatus: 'playing' };
 }
 
 // ── 1. 방 생성 (누구나 생성 가능, 생성자가 1번 입장으로 방장) ──
@@ -483,7 +512,7 @@ export async function createMafiaRoomAction(
           voteTarget: null,
           policeFindings: [],
         };
-        await supabase.from('streams_players').insert([
+        const { error: playerErr } = await supabase.from('streams_players').insert([
           {
             room_id: roomData.id,
             student_id: creatorId,
@@ -493,11 +522,21 @@ export async function createMafiaRoomAction(
           },
         ]);
 
-        const full = await loadRoomFull(roomData.id);
-        if (!full) return { success: false, error: '방 로드 실패' };
+        if (playerErr) {
+          console.error('createMafiaRoomAction player insert error:', playerErr);
+          await supabase.from('streams_rooms').delete().eq('id', roomData.id);
+          return { success: false, error: `방장 등록 실패: ${playerErr.message}` };
+        }
+
+        const hostPlayer: MafiaPlayerInternal = {
+          room_id: roomData.id,
+          student_id: creatorId,
+          student_name: cleanName,
+          ...hostData,
+        };
         return {
           success: true,
-          room: buildPublicRoom(full.roomRow, full.meta, full.players, creatorId),
+          room: buildPublicRoom(roomData, initialMeta, [hostPlayer], creatorId),
         };
       }
     }
@@ -509,7 +548,7 @@ export async function createMafiaRoomAction(
   }
 }
 
-// ── 2. 열려 있는 쉬는시간 마피아 방 목록 조회 ──
+// ── 2. 열려 있는 쉬는시간 마피아 방 목록 조회 (단일 IN 쿼리 최적화) ──
 export async function getOpenMafiaRoomsAction(): Promise<{
   success: boolean;
   rooms?: { id: string; room_code: string; status: string; playerCount: number; hostName: string; created_at?: string }[];
@@ -519,12 +558,26 @@ export async function getOpenMafiaRoomsAction(): Promise<{
     const supabase = await createClient();
     const { data: rooms, error } = await supabase
       .from('streams_rooms')
-      .select('*')
+      .select('id, room_code, status, created_at')
       .eq('created_by', MAFIA_CREATOR_TAG)
       .order('created_at', { ascending: false })
       .limit(20);
 
     if (error) return { success: false, error: error.message };
+    if (!rooms || rooms.length === 0) return { success: true, rooms: [] };
+
+    const roomIds = rooms.map((r) => r.id);
+    const { data: allPlayers } = await supabase
+      .from('streams_players')
+      .select('room_id, student_id, student_name, board')
+      .in('room_id', roomIds);
+
+    const byRoom = new Map<string, MafiaPlayerInternal[]>();
+    for (const row of allPlayers || []) {
+      const list = byRoom.get(row.room_id) || [];
+      list.push(parsePlayerRow(row));
+      byRoom.set(row.room_id, list);
+    }
 
     const result: {
       id: string;
@@ -535,15 +588,9 @@ export async function getOpenMafiaRoomsAction(): Promise<{
       created_at?: string;
     }[] = [];
 
-    for (const r of rooms || []) {
-      const { data: playerRows } = await supabase
-        .from('streams_players')
-        .select('*')
-        .eq('room_id', r.id);
-
-      const players = sortByJoinOrder((playerRows || []).map(parsePlayerRow));
-      if (players.length === 0) continue; // 빈 방 제외
-
+    for (const r of rooms) {
+      const players = sortByJoinOrder(byRoom.get(r.id) || []);
+      if (players.length === 0) continue;
       result.push({
         id: r.id,
         room_code: r.room_code,
@@ -573,7 +620,7 @@ export async function joinMafiaRoomAction(
 
     const { data: roomRow, error: roomErr } = await supabase
       .from('streams_rooms')
-      .select('*')
+      .select('id')
       .eq('room_code', roomCode.trim())
       .eq('created_by', MAFIA_CREATOR_TAG)
       .maybeSingle();
@@ -582,17 +629,16 @@ export async function joinMafiaRoomAction(
       return { success: false, error: '존재하지 않는 마피아 방 코드입니다.' };
     }
 
-    const full = await loadRoomFull(roomRow.id);
+    const full = await loadRoomFull(supabase, roomRow.id);
     if (!full) return { success: false, error: '방 정보를 불러올 수 없습니다.' };
 
     const existing = full.players.find((p) => p.student_id === studentId);
     if (existing) {
       existing.student_name = cleanName;
-      await savePlayerState(existing);
-      const refreshed = await loadRoomFull(roomRow.id);
+      await savePlayerState(supabase, existing);
       return {
         success: true,
-        room: buildPublicRoom(refreshed!.roomRow, refreshed!.meta, refreshed!.players, studentId),
+        room: buildPublicRoom(full.roomRow, full.meta, full.players, studentId),
       };
     }
 
@@ -605,12 +651,14 @@ export async function joinMafiaRoomAction(
     }
 
     const assignOrder = full.meta.nextJoinOrder;
-    full.meta.nextJoinOrder = assignOrder + 1;
-    full.meta.chats = [
-      ...full.meta.chats,
-      makeChat('system', '사회자', `👋 [${cleanName}] 님이 방에 입장했습니다.`, 'system'),
-    ];
-    await saveRoomMeta(roomRow.id, full.meta);
+    const nextMeta: MafiaRoomMetaInternal = {
+      ...full.meta,
+      nextJoinOrder: assignOrder + 1,
+      chats: [
+        ...full.meta.chats,
+        makeChat('system', '사회자', `👋 [${cleanName}] 님이 방에 입장했습니다.`, 'system'),
+      ],
+    };
 
     const newPlayerData = {
       joinOrder: assignOrder,
@@ -622,20 +670,38 @@ export async function joinMafiaRoomAction(
       policeFindings: [],
     };
 
-    await supabase.from('streams_players').insert([
-      {
-        room_id: roomRow.id,
-        student_id: studentId,
-        student_name: cleanName,
-        board: [newPlayerData],
-        score: 0,
-      },
+    const [, insertRes] = await Promise.all([
+      saveRoomMeta(supabase, roomRow.id, nextMeta),
+      supabase.from('streams_players').insert([
+        {
+          room_id: roomRow.id,
+          student_id: studentId,
+          student_name: cleanName,
+          board: [newPlayerData],
+          score: 0,
+        },
+      ]),
     ]);
 
-    const refreshed = await loadRoomFull(roomRow.id);
+    if (insertRes.error) {
+      return { success: false, error: `방 입장 저장 실패: ${insertRes.error.message}` };
+    }
+
+    const newPlayer: MafiaPlayerInternal = {
+      room_id: roomRow.id,
+      student_id: studentId,
+      student_name: cleanName,
+      ...newPlayerData,
+    };
+
     return {
       success: true,
-      room: buildPublicRoom(refreshed!.roomRow, refreshed!.meta, refreshed!.players, studentId),
+      room: buildPublicRoom(
+        full.roomRow,
+        { ...nextMeta, chats: nextMeta.chats.slice(-80) },
+        [...full.players, newPlayer],
+        studentId
+      ),
     };
   } catch (e) {
     console.error('joinMafiaRoomAction error:', e);
@@ -661,17 +727,29 @@ export async function getMafiaRoomAction(
       return { success: false, error: '존재하지 않거나 종료된 방입니다.' };
     }
 
-    let full = await loadRoomFull(roomRow.id);
+    const full = await loadRoomFull(supabase, roomRow.id);
     if (!full) return { success: false, error: '방 데이터를 불러올 수 없습니다.' };
 
-    // 타이머 자동 만료 체크 (방장이 우선 처리하고, 방장이 느리면 1.5초 뒤 다른 클라이언트 요청도 처리)
     const hostId = full.players.length > 0 ? full.players[0].student_id : null;
     const graceMs = requesterId === hostId ? 0 : 1500;
 
     if (full.meta.phaseEndsAt && Date.now() >= full.meta.phaseEndsAt + graceMs) {
       if (full.meta.phase === 'night') {
-        await resolveNightPhase(full.roomRow.id, full.meta, full.players);
-        full = (await loadRoomFull(roomRow.id))!;
+        const { nextMeta, nextStatus } = await resolveNightPhase(
+          supabase,
+          full.roomRow.id,
+          full.meta,
+          full.players
+        );
+        return {
+          success: true,
+          room: buildPublicRoom(
+            { ...full.roomRow, status: nextStatus },
+            nextMeta,
+            full.players,
+            requesterId
+          ),
+        };
       } else if (full.meta.phase === 'day_discuss') {
         const nextMeta: MafiaRoomMetaInternal = {
           ...full.meta,
@@ -683,11 +761,32 @@ export async function getMafiaRoomAction(
             makeChat('system', '사회자', '🗳️ 투표가 시작되었습니다! 의심되는 참가자를 선택해 주세요.', 'system'),
           ],
         };
-        await saveRoomMeta(full.roomRow.id, nextMeta, 'playing');
-        full = (await loadRoomFull(roomRow.id))!;
+        const savedMeta = await saveRoomMeta(supabase, full.roomRow.id, nextMeta, 'playing');
+        return {
+          success: true,
+          room: buildPublicRoom(
+            { ...full.roomRow, status: 'playing' },
+            savedMeta,
+            full.players,
+            requesterId
+          ),
+        };
       } else if (full.meta.phase === 'day_vote') {
-        await resolveVotePhase(full.roomRow.id, full.meta, full.players);
-        full = (await loadRoomFull(roomRow.id))!;
+        const { nextMeta, nextStatus } = await resolveVotePhase(
+          supabase,
+          full.roomRow.id,
+          full.meta,
+          full.players
+        );
+        return {
+          success: true,
+          room: buildPublicRoom(
+            { ...full.roomRow, status: nextStatus },
+            nextMeta,
+            full.players,
+            requesterId
+          ),
+        };
       }
     }
 
@@ -708,7 +807,7 @@ export async function leaveMafiaRoomAction(
 ): Promise<{ success: boolean; error?: string }> {
   try {
     const supabase = await createClient();
-    const full = await loadRoomFull(roomId);
+    const full = await loadRoomFull(supabase, roomId);
     if (!full) return { success: true };
 
     const leavingPlayer = full.players.find((p) => p.student_id === studentId);
@@ -723,7 +822,6 @@ export async function leaveMafiaRoomAction(
     const remaining = full.players.filter((p) => p.student_id !== studentId);
 
     if (remaining.length === 0) {
-      // 아무도 남지 않으면 방 삭제
       await supabase
         .from('streams_rooms')
         .delete()
@@ -732,7 +830,6 @@ export async function leaveMafiaRoomAction(
       return { success: true };
     }
 
-    // 남은 인원 중 가장 먼저 들어온 인원(remaining[0])이 방장!
     const newHost = remaining[0];
     const msgs: MafiaChatMessage[] = [...full.meta.chats];
 
@@ -752,7 +849,6 @@ export async function leaveMafiaRoomAction(
       );
     }
 
-    // 게임 진행 중에 나갔다면 승리 조건 재확인
     if (full.meta.phase !== 'waiting' && full.meta.phase !== 'ended') {
       const winner = checkWinner(remaining);
       if (winner) {
@@ -762,6 +858,7 @@ export async function leaveMafiaRoomAction(
             : '🕶️ 인원 변동으로 마피아 팀이 승리했습니다!';
         msgs.push(makeChat('system', '사회자', winMsg, 'system'));
         await saveRoomMeta(
+          supabase,
           roomId,
           {
             ...full.meta,
@@ -777,7 +874,7 @@ export async function leaveMafiaRoomAction(
       }
     }
 
-    await saveRoomMeta(roomId, { ...full.meta, chats: msgs });
+    await saveRoomMeta(supabase, roomId, { ...full.meta, chats: msgs });
     return { success: true };
   } catch (e) {
     console.error('leaveMafiaRoomAction error:', e);
@@ -792,7 +889,8 @@ export async function startMafiaGameAction(
   discussSeconds: number = 90
 ): Promise<{ success: boolean; room?: MafiaRoomPublic; error?: string }> {
   try {
-    const full = await loadRoomFull(roomId);
+    const supabase = await createClient();
+    const full = await loadRoomFull(supabase, roomId);
     if (!full) return { success: false, error: '방을 찾을 수 없습니다.' };
 
     const hostId = full.players.length > 0 ? full.players[0].student_id : null;
@@ -816,7 +914,6 @@ export async function startMafiaGameAction(
       p.nightActed = false;
       p.voteTarget = null;
       p.policeFindings = [];
-      await savePlayerState(p);
     }
 
     const nextMeta: MafiaRoomMetaInternal = {
@@ -834,12 +931,19 @@ export async function startMafiaGameAction(
       ],
     };
 
-    await saveRoomMeta(roomId, nextMeta, 'playing');
+    const [, savedMeta] = await Promise.all([
+      Promise.all(full.players.map((p) => savePlayerState(supabase, p))),
+      saveRoomMeta(supabase, roomId, nextMeta, 'playing'),
+    ]);
 
-    const updated = await loadRoomFull(roomId);
     return {
       success: true,
-      room: buildPublicRoom(updated!.roomRow, updated!.meta, updated!.players, requesterId),
+      room: buildPublicRoom(
+        { ...full.roomRow, status: 'playing' },
+        savedMeta,
+        full.players,
+        requesterId
+      ),
     };
   } catch (e) {
     console.error('startMafiaGameAction error:', e);
@@ -854,7 +958,8 @@ export async function submitMafiaNightAction(
   targetStudentId: string
 ): Promise<{ success: boolean; room?: MafiaRoomPublic; error?: string }> {
   try {
-    const full = await loadRoomFull(roomId);
+    const supabase = await createClient();
+    const full = await loadRoomFull(supabase, roomId);
     if (!full) return { success: false, error: '방을 찾을 수 없습니다.' };
     if (full.meta.phase !== 'night') {
       return { success: false, error: '현재 밤 행동 단계가 아닙니다.' };
@@ -888,31 +993,39 @@ export async function submitMafiaNightAction(
           isMafia: target.role === 'mafia',
         },
       ];
-      await savePlayerState(actor);
     } else {
-      // 마피아 / 의사
       actor.nightTarget = targetStudentId;
       actor.nightActed = true;
-      await savePlayerState(actor);
     }
 
-    // 모든 살아있는 특수 직업(마피아, 경찰, 의사)이 행동을 완료했는지 체크
-    const refreshed = await loadRoomFull(roomId);
-    if (!refreshed) return { success: false, error: '동기화 오류' };
+    await savePlayerState(supabase, actor);
 
-    const activeRoles = refreshed.players.filter(
+    const activeRoles = full.players.filter(
       (p) => p.isAlive && (p.role === 'mafia' || p.role === 'police' || p.role === 'doctor')
     );
     const allActed = activeRoles.length > 0 && activeRoles.every((p) => p.nightActed);
 
     if (allActed) {
-      await resolveNightPhase(refreshed.roomRow.id, refreshed.meta, refreshed.players);
+      const { nextMeta, nextStatus } = await resolveNightPhase(
+        supabase,
+        full.roomRow.id,
+        full.meta,
+        full.players
+      );
+      return {
+        success: true,
+        room: buildPublicRoom(
+          { ...full.roomRow, status: nextStatus },
+          nextMeta,
+          full.players,
+          studentId
+        ),
+      };
     }
 
-    const finalFull = await loadRoomFull(roomId);
     return {
       success: true,
-      room: buildPublicRoom(finalFull!.roomRow, finalFull!.meta, finalFull!.players, studentId),
+      room: buildPublicRoom(full.roomRow, full.meta, full.players, studentId),
     };
   } catch (e) {
     console.error('submitMafiaNightAction error:', e);
@@ -926,7 +1039,8 @@ export async function advanceMafiaPhaseAction(
   requesterId: string
 ): Promise<{ success: boolean; room?: MafiaRoomPublic; error?: string }> {
   try {
-    const full = await loadRoomFull(roomId);
+    const supabase = await createClient();
+    const full = await loadRoomFull(supabase, roomId);
     if (!full) return { success: false, error: '방을 찾을 수 없습니다.' };
 
     const hostId = full.players.length > 0 ? full.players[0].student_id : null;
@@ -935,7 +1049,21 @@ export async function advanceMafiaPhaseAction(
     }
 
     if (full.meta.phase === 'night') {
-      await resolveNightPhase(full.roomRow.id, full.meta, full.players);
+      const { nextMeta, nextStatus } = await resolveNightPhase(
+        supabase,
+        full.roomRow.id,
+        full.meta,
+        full.players
+      );
+      return {
+        success: true,
+        room: buildPublicRoom(
+          { ...full.roomRow, status: nextStatus },
+          nextMeta,
+          full.players,
+          requesterId
+        ),
+      };
     } else if (full.meta.phase === 'day_discuss') {
       const nextMeta: MafiaRoomMetaInternal = {
         ...full.meta,
@@ -947,15 +1075,37 @@ export async function advanceMafiaPhaseAction(
           makeChat('system', '사회자', '🗳️ 낮 투표가 시작되었습니다!', 'system'),
         ],
       };
-      await saveRoomMeta(full.roomRow.id, nextMeta, 'playing');
+      const savedMeta = await saveRoomMeta(supabase, full.roomRow.id, nextMeta, 'playing');
+      return {
+        success: true,
+        room: buildPublicRoom(
+          { ...full.roomRow, status: 'playing' },
+          savedMeta,
+          full.players,
+          requesterId
+        ),
+      };
     } else if (full.meta.phase === 'day_vote') {
-      await resolveVotePhase(full.roomRow.id, full.meta, full.players);
+      const { nextMeta, nextStatus } = await resolveVotePhase(
+        supabase,
+        full.roomRow.id,
+        full.meta,
+        full.players
+      );
+      return {
+        success: true,
+        room: buildPublicRoom(
+          { ...full.roomRow, status: nextStatus },
+          nextMeta,
+          full.players,
+          requesterId
+        ),
+      };
     }
 
-    const updated = await loadRoomFull(roomId);
     return {
       success: true,
-      room: buildPublicRoom(updated!.roomRow, updated!.meta, updated!.players, requesterId),
+      room: buildPublicRoom(full.roomRow, full.meta, full.players, requesterId),
     };
   } catch (e) {
     console.error('advanceMafiaPhaseAction error:', e);
@@ -970,7 +1120,8 @@ export async function submitMafiaVoteAction(
   targetStudentId: string | 'SKIP'
 ): Promise<{ success: boolean; room?: MafiaRoomPublic; error?: string }> {
   try {
-    const full = await loadRoomFull(roomId);
+    const supabase = await createClient();
+    const full = await loadRoomFull(supabase, roomId);
     if (!full) return { success: false, error: '방을 찾을 수 없습니다.' };
     if (full.meta.phase !== 'day_vote') {
       return { success: false, error: '현재 투표 시간이 아닙니다.' };
@@ -987,22 +1138,32 @@ export async function submitMafiaVoteAction(
     }
 
     voter.voteTarget = targetStudentId;
-    await savePlayerState(voter);
+    await savePlayerState(supabase, voter);
 
-    const refreshed = await loadRoomFull(roomId);
-    if (!refreshed) return { success: false, error: '동기화 오류' };
-
-    const alivePlayers = refreshed.players.filter((p) => p.isAlive);
+    const alivePlayers = full.players.filter((p) => p.isAlive);
     const allVoted = alivePlayers.length > 0 && alivePlayers.every((p) => p.voteTarget !== null);
 
     if (allVoted) {
-      await resolveVotePhase(refreshed.roomRow.id, refreshed.meta, refreshed.players);
+      const { nextMeta, nextStatus } = await resolveVotePhase(
+        supabase,
+        full.roomRow.id,
+        full.meta,
+        full.players
+      );
+      return {
+        success: true,
+        room: buildPublicRoom(
+          { ...full.roomRow, status: nextStatus },
+          nextMeta,
+          full.players,
+          studentId
+        ),
+      };
     }
 
-    const finalFull = await loadRoomFull(roomId);
     return {
       success: true,
-      room: buildPublicRoom(finalFull!.roomRow, finalFull!.meta, finalFull!.players, studentId),
+      room: buildPublicRoom(full.roomRow, full.meta, full.players, studentId),
     };
   } catch (e) {
     console.error('submitMafiaVoteAction error:', e);
@@ -1020,7 +1181,8 @@ export async function sendMafiaChatAction(
     const cleanText = text.trim();
     if (!cleanText) return { success: false, error: '메시지를 입력해 주세요.' };
 
-    const full = await loadRoomFull(roomId);
+    const supabase = await createClient();
+    const full = await loadRoomFull(supabase, roomId);
     if (!full) return { success: false, error: '방을 찾을 수 없습니다.' };
 
     const sender = full.players.find((p) => p.student_id === studentId);
@@ -1043,12 +1205,11 @@ export async function sendMafiaChatAction(
       ...full.meta,
       chats: [...full.meta.chats, makeChat(sender.student_id, sender.student_name, cleanText, channel)],
     };
-    await saveRoomMeta(roomId, nextMeta);
+    const savedMeta = await saveRoomMeta(supabase, roomId, nextMeta);
 
-    const updated = await loadRoomFull(roomId);
     return {
       success: true,
-      room: buildPublicRoom(updated!.roomRow, updated!.meta, updated!.players, studentId),
+      room: buildPublicRoom(full.roomRow, savedMeta, full.players, studentId),
     };
   } catch (e) {
     console.error('sendMafiaChatAction error:', e);
@@ -1062,7 +1223,8 @@ export async function resetMafiaRoomAction(
   requesterId: string
 ): Promise<{ success: boolean; room?: MafiaRoomPublic; error?: string }> {
   try {
-    const full = await loadRoomFull(roomId);
+    const supabase = await createClient();
+    const full = await loadRoomFull(supabase, roomId);
     if (!full) return { success: false, error: '방을 찾을 수 없습니다.' };
 
     const hostId = full.players.length > 0 ? full.players[0].student_id : null;
@@ -1077,7 +1239,6 @@ export async function resetMafiaRoomAction(
       p.nightActed = false;
       p.voteTarget = null;
       p.policeFindings = [];
-      await savePlayerState(p);
     }
 
     const nextMeta: MafiaRoomMetaInternal = {
@@ -1092,12 +1253,20 @@ export async function resetMafiaRoomAction(
         makeChat('system', '사회자', '🔄 대기실로 돌아왔습니다. 새 게임을 준비하세요!', 'system'),
       ],
     };
-    await saveRoomMeta(roomId, nextMeta, 'waiting');
 
-    const updated = await loadRoomFull(roomId);
+    const [, savedMeta] = await Promise.all([
+      Promise.all(full.players.map((p) => savePlayerState(supabase, p))),
+      saveRoomMeta(supabase, roomId, nextMeta, 'waiting'),
+    ]);
+
     return {
       success: true,
-      room: buildPublicRoom(updated!.roomRow, updated!.meta, updated!.players, requesterId),
+      room: buildPublicRoom(
+        { ...full.roomRow, status: 'waiting' },
+        savedMeta,
+        full.players,
+        requesterId
+      ),
     };
   } catch (e) {
     console.error('resetMafiaRoomAction error:', e);
@@ -1112,7 +1281,7 @@ export async function deleteMafiaRoomAction(
 ): Promise<{ success: boolean; error?: string }> {
   try {
     const supabase = await createClient();
-    const full = await loadRoomFull(roomId);
+    const full = await loadRoomFull(supabase, roomId);
     if (!full) return { success: true };
 
     const hostId = full.players.length > 0 ? full.players[0].student_id : null;

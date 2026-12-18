@@ -149,21 +149,24 @@ function ensureValidWildcardOrder(meta: AuctionRoomMeta): AuctionRoomMeta {
 }
 
 // DB row -> AuctionRoomFull 파싱 헬퍼
-async function loadAuctionRoomById(roomId: string): Promise<AuctionRoomFull | null> {
-  const supabase = await createClient();
-  const { data: room, error: roomErr } = await supabase
-    .from('streams_rooms')
-    .select('*')
-    .eq('id', roomId)
-    .eq('created_by', AUCTION_CREATOR_TAG)
-    .maybeSingle();
+async function loadAuctionRoomById(
+  roomId: string,
+  clientArg?: Awaited<ReturnType<typeof createClient>>
+): Promise<AuctionRoomFull | null> {
+  const supabase = clientArg || (await createClient());
+  const [roomRes, playerRes] = await Promise.all([
+    supabase
+      .from('streams_rooms')
+      .select('*')
+      .eq('id', roomId)
+      .eq('created_by', AUCTION_CREATOR_TAG)
+      .maybeSingle(),
+    supabase.from('streams_players').select('*').eq('room_id', roomId),
+  ]);
 
-  if (roomErr || !room) return null;
-
-  const { data: playerRows } = await supabase
-    .from('streams_players')
-    .select('*')
-    .eq('room_id', room.id);
+  if (roomRes.error || !roomRes.data) return null;
+  const room = roomRes.data;
+  const playerRows = playerRes.data;
 
   const rawMeta = Array.isArray(room.numbers) ? room.numbers[0] : room.numbers;
   const meta: AuctionRoomMeta = rawMeta && rawMeta.deck ? rawMeta : createInitialMeta();
@@ -187,8 +190,12 @@ async function loadAuctionRoomById(roomId: string): Promise<AuctionRoomFull | nu
 }
 
 // 특정 팀의 row 업데이트 헬퍼
-async function saveTeamState(roomId: string, team: AuctionTeamState) {
-  const supabase = await createClient();
+async function saveTeamState(
+  roomId: string,
+  team: AuctionTeamState,
+  clientArg?: Awaited<ReturnType<typeof createClient>>
+) {
+  const supabase = clientArg || (await createClient());
   const evalRes = evaluateTeamScore(team.cards, team.secretMission, team.randomInt);
   await supabase
     .from('streams_players')
@@ -206,9 +213,10 @@ async function saveTeamState(roomId: string, team: AuctionTeamState) {
 async function saveRoomMeta(
   roomId: string,
   meta: AuctionRoomMeta,
-  status?: 'waiting' | 'playing' | 'ended'
+  status?: 'waiting' | 'playing' | 'ended',
+  clientArg?: Awaited<ReturnType<typeof createClient>>
 ) {
-  const supabase = await createClient();
+  const supabase = clientArg || (await createClient());
   const updatePayload: Record<string, unknown> = {
     numbers: [meta],
   };
@@ -414,7 +422,8 @@ export async function startAuctionGameAction(
   roomId: string
 ): Promise<{ success: boolean; room?: AuctionRoomFull; error?: string }> {
   try {
-    const full = await loadAuctionRoomById(roomId);
+    const supabase = await createClient();
+    const full = await loadAuctionRoomById(roomId, supabase);
     if (!full) return { success: false, error: '방 정보를 찾을 수 없습니다.' };
 
     // 미확정 팀도 기본값으로 확정 처리 및 입찰값 초기화
@@ -425,10 +434,9 @@ export async function startAuctionGameAction(
       t.rebidAmount = null;
       t.hasRebid = false;
       t.rpsChoice = null;
-      await saveTeamState(roomId, t);
     }
 
-    let meta = ensureValidWildcardOrder({
+    const meta = ensureValidWildcardOrder({
       ...full.meta,
       phase: 'bidding',
       currentCardIndex: 0,
@@ -439,9 +447,11 @@ export async function startAuctionGameAction(
       lastRoundMessage: '1라운드 경매가 시작되었습니다! 각 팀은 입찰 금액을 비공개로 제출하세요.',
     });
 
-    await saveRoomMeta(roomId, meta, 'playing');
-    const updated = await loadAuctionRoomById(roomId);
-    return { success: true, room: updated! };
+    await Promise.all([
+      ...full.teams.map((t) => saveTeamState(roomId, t, supabase)),
+      saveRoomMeta(roomId, meta, 'playing', supabase),
+    ]);
+    return { success: true, room: { ...full, meta, status: 'playing' } };
   } catch (e) {
     console.error('startAuctionGameAction error:', e);
     return { success: false, error: '경매 시작 실패' };
@@ -972,7 +982,8 @@ export async function nextAuctionRoundAction(
   roomId: string
 ): Promise<{ success: boolean; room?: AuctionRoomFull; error?: string }> {
   try {
-    const full = await loadAuctionRoomById(roomId);
+    const supabase = await createClient();
+    const full = await loadAuctionRoomById(roomId, supabase);
     if (!full) return { success: false, error: '방 정보를 찾을 수 없습니다.' };
 
     const nextIndex = full.meta.currentCardIndex + 1;
@@ -984,12 +995,11 @@ export async function nextAuctionRoundAction(
       t.rebidAmount = null;
       t.hasRebid = false;
       t.rpsChoice = null;
-      await saveTeamState(roomId, t);
     }
 
+    let nextMeta: AuctionRoomMeta;
     if (nextIndex >= full.meta.deck.length) {
-      // 24장 경매가 모두 끝남 -> 최종 숫자 계산(순서 배치) 단계로 이동
-      const nextMeta: AuctionRoomMeta = {
+      nextMeta = {
         ...full.meta,
         phase: 'arranging',
         tiedTeams: [],
@@ -997,9 +1007,8 @@ export async function nextAuctionRoundAction(
         lastRoundMessage:
           '🎯 24장의 경매가 모두 종료되었습니다! 각 팀은 획득한 카드의 사용 순서를 자유롭게 배치하여 최종 숫자를 완성하세요!',
       };
-      await saveRoomMeta(roomId, nextMeta);
     } else {
-      let nextMeta: AuctionRoomMeta = {
+      nextMeta = ensureValidWildcardOrder({
         ...full.meta,
         phase: 'bidding',
         currentCardIndex: nextIndex,
@@ -1008,13 +1017,14 @@ export async function nextAuctionRoundAction(
         pendingWinnerTeam: null,
         pendingWinningBid: 0,
         lastRoundMessage: `${nextIndex + 1}라운드 경매 카드가 공개되었습니다! 각 팀은 제한 시간 안에 비공개로 입찰해 주세요.`,
-      };
-      nextMeta = ensureValidWildcardOrder(nextMeta);
-      await saveRoomMeta(roomId, nextMeta);
+      });
     }
 
-    const updated = await loadAuctionRoomById(roomId);
-    return { success: true, room: updated! };
+    await Promise.all([
+      ...full.teams.map((t) => saveTeamState(roomId, t, supabase)),
+      saveRoomMeta(roomId, nextMeta, undefined, supabase),
+    ]);
+    return { success: true, room: { ...full, meta: nextMeta } };
   } catch (e) {
     console.error('nextAuctionRoundAction error:', e);
     return { success: false, error: '다음 라운드 진행 실패' };
@@ -1093,12 +1103,12 @@ export async function finishAuctionGameAction(
   roomId: string
 ): Promise<{ success: boolean; room?: AuctionRoomFull; error?: string }> {
   try {
-    const full = await loadAuctionRoomById(roomId);
+    const supabase = await createClient();
+    const full = await loadAuctionRoomById(roomId, supabase);
     if (!full) return { success: false, error: '방 정보를 찾을 수 없습니다.' };
 
     for (const t of full.teams) {
       t.orderConfirmed = true;
-      await saveTeamState(roomId, t);
     }
 
     const nextMeta: AuctionRoomMeta = {
@@ -1107,10 +1117,12 @@ export async function finishAuctionGameAction(
       lastRoundMessage:
         '🏆 모든 계산이 완료되어 최종 점수와 우승팀이 발표되었습니다! 각 팀의 비밀 임무와 계산 과정을 확인해 보세요!',
     };
-    await saveRoomMeta(roomId, nextMeta, 'ended');
+    await Promise.all([
+      ...full.teams.map((t) => saveTeamState(roomId, t, supabase)),
+      saveRoomMeta(roomId, nextMeta, 'ended', supabase),
+    ]);
 
-    const updated = await loadAuctionRoomById(roomId);
-    return { success: true, room: updated! };
+    return { success: true, room: { ...full, meta: nextMeta, status: 'ended' } };
   } catch (e) {
     console.error('finishAuctionGameAction error:', e);
     return { success: false, error: '결과 발표 전환 실패' };
@@ -1122,21 +1134,25 @@ export async function resetAuctionGameAction(
   roomId: string
 ): Promise<{ success: boolean; room?: AuctionRoomFull; error?: string }> {
   try {
-    const full = await loadAuctionRoomById(roomId);
+    const supabase = await createClient();
+    const full = await loadAuctionRoomById(roomId, supabase);
     if (!full) return { success: false, error: '방 정보를 찾을 수 없습니다.' };
 
     const freshTeams = createInitialTeams();
-    // 기존 접속한 팀원 명단은 유지해 주면 재게임 시 편리함
     for (let i = 0; i < 6; i++) {
       freshTeams[i].members = full.teams[i]?.members || [];
-      await saveTeamState(roomId, freshTeams[i]);
     }
 
     const freshMeta = createInitialMeta();
-    await saveRoomMeta(roomId, freshMeta, 'waiting');
+    await Promise.all([
+      ...freshTeams.map((t) => saveTeamState(roomId, t, supabase)),
+      saveRoomMeta(roomId, freshMeta, 'waiting', supabase),
+    ]);
 
-    const updated = await loadAuctionRoomById(roomId);
-    return { success: true, room: updated! };
+    return {
+      success: true,
+      room: { ...full, teams: freshTeams, meta: freshMeta, status: 'waiting' },
+    };
   } catch (e) {
     console.error('resetAuctionGameAction error:', e);
     return { success: false, error: '게임 리셋 실패' };

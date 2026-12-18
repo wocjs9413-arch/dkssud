@@ -106,31 +106,50 @@ export default function StreamsGame({ currentUser, onOpenAuth }: StreamsGameProp
   // 방 상태 실시간 주기적 폴링 (1초마다 자동 동기화)
 
 
-  // 방 상태 실시간 주기적 폴링 (1초마다 빠른 업데이트)
+  // 방 상태 실시간 주기적 폴링 (Route Handler로 비차단 동기화)
   useEffect(() => {
     if (!currentRoom?.room_code) return;
 
-    const fetchRoomState = async () => {
-      const res = await getStreamsRoomAction(currentRoom.room_code);
-      if (res.success && res.room) {
-        setCurrentRoom(res.room);
-        if (res.players) {
-          setPlayers(res.players);
+    let cancelled = false;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    const roomCode = currentRoom.room_code;
 
-          // 관전 모달이 열려있는 경우 선택된 학생의 보드 실시간 동기화
-          setSelectedPlayerForView((prevView) => {
-            if (!prevView) return null;
-            const updated = res.players?.find((p) => p.student_id === prevView.student_id);
-            return updated || prevView;
-          });
+    const fetchRoomState = async () => {
+      try {
+        const res = await fetch(
+          `/api/game-poll?game=streams&code=${encodeURIComponent(roomCode)}`,
+          { cache: 'no-store' }
+        );
+        const json = await res.json();
+        if (cancelled) return;
+        if (json.success && json.room) {
+          setCurrentRoom(json.room);
+          if (json.players) {
+            setPlayers(json.players);
+
+            // 관전 모달이 열려있는 경우 선택된 학생의 보드 실시간 동기화
+            setSelectedPlayerForView((prevView) => {
+              if (!prevView) return null;
+              const updated = json.players?.find((p: StreamsPlayer) => p.student_id === prevView.student_id);
+              return updated || prevView;
+            });
+          }
+        }
+      } catch {
+        // ignore transient polling error
+      } finally {
+        if (!cancelled) {
+          timerId = setTimeout(fetchRoomState, 1200);
         }
       }
     };
 
     fetchRoomState();
-    const interval = setInterval(fetchRoomState, 1000);
 
-    return () => clearInterval(interval);
+    return () => {
+      cancelled = true;
+      if (timerId) clearTimeout(timerId);
+    };
   }, [currentRoom?.room_code]);
 
 

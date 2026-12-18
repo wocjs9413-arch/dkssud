@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import {
   createAuctionRoomAction,
   getAuctionRoomAction,
@@ -79,6 +79,7 @@ export default function AuctionGame({ currentUser }: AuctionGameProps) {
 
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const lastMutationAtRef = useRef<number>(0);
 
   const isAdmin = currentUser?.student_id === '10000';
 
@@ -119,19 +120,39 @@ export default function AuctionGame({ currentUser }: AuctionGameProps) {
     }
   }, [isAdmin, currentRoom]);
 
-  // 1초 주기 실시간 방 상태 폴링
+  // 실시간 방 상태 폴링 (Route Handler로 비차단 동기화)
   useEffect(() => {
     if (!currentRoom?.room_code) return;
+    const roomCode = currentRoom.room_code;
+    let cancelled = false;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
 
     const pollRoom = async () => {
-      const res = await getAuctionRoomAction(currentRoom.room_code);
-      if (res.success && res.room) {
-        setCurrentRoom(res.room);
+      const reqStartedAt = Date.now();
+      try {
+        const res = await fetch(
+          `/api/game-poll?game=auction&code=${encodeURIComponent(roomCode)}`,
+          { cache: 'no-store' }
+        );
+        const json = await res.json();
+        if (cancelled) return;
+        if (json.success && json.room && reqStartedAt >= lastMutationAtRef.current) {
+          setCurrentRoom(json.room);
+        }
+      } catch {
+        // ignore transient polling error
+      } finally {
+        if (!cancelled) {
+          timerId = setTimeout(pollRoom, 1200);
+        }
       }
     };
 
-    const interval = setInterval(pollRoom, 1000);
-    return () => clearInterval(interval);
+    timerId = setTimeout(pollRoom, 1200);
+    return () => {
+      cancelled = true;
+      if (timerId) clearTimeout(timerId);
+    };
   }, [currentRoom?.room_code]);
 
   // 라운드가 바뀌거나 동점 최소 금액이 바뀌면 입력창 기본값 동기화
@@ -142,19 +163,29 @@ export default function AuctionGame({ currentUser }: AuctionGameProps) {
     }
   }, [currentRoom?.meta.phase, currentRoom?.meta.currentCardIndex, currentRoom?.meta.tieMinBid]);
 
+  const applyRoomMutation = (room: AuctionRoomFull) => {
+    lastMutationAtRef.current = Date.now();
+    setCurrentRoom(room);
+  };
+
   // 관리자: 새 경매 방 생성
   const handleCreateRoom = async () => {
     if (!currentUser || !isAdmin) return;
     setLoading(true);
     setErrorMsg('');
-    const res = await createAuctionRoomAction(currentUser.student_id);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-      fetchAdminRoomList();
-    } else {
-      setErrorMsg(res.error || '방 생성에 실패했습니다.');
+    try {
+      const res = await createAuctionRoomAction(currentUser.student_id);
+      if (res.success && res.room) {
+        applyRoomMutation(res.room);
+        fetchAdminRoomList();
+      } else {
+        setErrorMsg(res.error || '방 생성에 실패했습니다.');
+      }
+    } catch {
+      setErrorMsg('방 생성 요청 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 관리자: 방 삭제
@@ -162,26 +193,34 @@ export default function AuctionGame({ currentUser }: AuctionGameProps) {
     if (!currentUser || !isAdmin) return;
     if (!confirm(`숫자 경매 방 [ ${roomCode} ]을(를) 삭제하시겠습니까?`)) return;
     setLoading(true);
-    const res = await deleteAuctionRoomAction(currentUser.student_id, roomId);
-    if (res.success) {
-      fetchAdminRoomList();
-    } else {
-      alert(res.error || '방 삭제 실패');
+    try {
+      const res = await deleteAuctionRoomAction(currentUser.student_id, roomId);
+      if (res.success) {
+        fetchAdminRoomList();
+      } else {
+        alert(res.error || '방 삭제 실패');
+      }
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 관리자: 방 입장
   const handleAdminEnterRoom = async (roomCode: string) => {
     setLoading(true);
     setErrorMsg('');
-    const res = await getAuctionRoomAction(roomCode);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-    } else {
-      setErrorMsg(res.error || '방 입장 실패');
+    try {
+      const res = await getAuctionRoomAction(roomCode);
+      if (res.success && res.room) {
+        applyRoomMutation(res.room);
+      } else {
+        setErrorMsg(res.error || '방 입장 실패');
+      }
+    } catch {
+      setErrorMsg('방 입장 요청 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 학생/참가자: 방 참가
@@ -199,22 +238,25 @@ export default function AuctionGame({ currentUser }: AuctionGameProps) {
 
     setLoading(true);
     setErrorMsg('');
+    try {
+      const getRes = await getAuctionRoomAction(roomCodeInput.trim());
+      if (!getRes.success || !getRes.room) {
+        setErrorMsg(getRes.error || '존재하지 않는 방 코드입니다.');
+        return;
+      }
 
-    const getRes = await getAuctionRoomAction(roomCodeInput.trim());
-    if (!getRes.success || !getRes.room) {
-      setErrorMsg(getRes.error || '존재하지 않는 방 코드입니다.');
+      const pid = getParticipantId();
+      const joinRes = await joinAuctionTeamAction(getRes.room.id, pid, nickname, selectedTeamNum);
+      if (joinRes.success && joinRes.room) {
+        applyRoomMutation(joinRes.room);
+      } else {
+        setErrorMsg(joinRes.error || '방 참가에 실패했습니다.');
+      }
+    } catch {
+      setErrorMsg('방 참가 중 네트워크 오류가 발생했습니다.');
+    } finally {
       setLoading(false);
-      return;
     }
-
-    const pid = getParticipantId();
-    const joinRes = await joinAuctionTeamAction(getRes.room.id, pid, nickname, selectedTeamNum);
-    if (joinRes.success && joinRes.room) {
-      setCurrentRoom(joinRes.room);
-    } else {
-      setErrorMsg(joinRes.error || '방 참가에 실패했습니다.');
-    }
-    setLoading(false);
   };
 
   // 대기실에서 소속 팀 변경
@@ -223,26 +265,37 @@ export default function AuctionGame({ currentUser }: AuctionGameProps) {
     setSelectedTeamNum(teamNum);
     if (isAdmin) return;
     setLoading(true);
-    const pid = getParticipantId();
-    const nickname = nicknameInput.trim() || currentUser?.name || '학생';
-    const res = await joinAuctionTeamAction(currentRoom.id, pid, nickname, teamNum);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
+    try {
+      const pid = getParticipantId();
+      const nickname = nicknameInput.trim() || currentUser?.name || '학생';
+      const res = await joinAuctionTeamAction(currentRoom.id, pid, nickname, teamNum);
+      if (res.success && res.room) {
+        applyRoomMutation(res.room);
+      }
+    } catch {
+      setErrorMsg('팀 변경 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 비밀 임무 선택
   const handleSelectMission = async (teamNum: number, mission: SecretMissionType) => {
     if (!currentRoom) return;
     setLoading(true);
-    const res = await selectSecretMissionAction(currentRoom.id, teamNum, mission);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-    } else {
-      setErrorMsg(res.error || '비밀 임무 선택 실패');
+    setErrorMsg('');
+    try {
+      const res = await selectSecretMissionAction(currentRoom.id, teamNum, mission);
+      if (res.success && res.room) {
+        applyRoomMutation(res.room);
+      } else {
+        setErrorMsg(res.error || '비밀 임무 선택 실패');
+      }
+    } catch {
+      setErrorMsg('비밀 임무 선택 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 관리자: 1라운드 경매 시작
@@ -250,13 +303,18 @@ export default function AuctionGame({ currentUser }: AuctionGameProps) {
     if (!currentRoom || !isAdmin) return;
     setLoading(true);
     setErrorMsg('');
-    const res = await startAuctionGameAction(currentRoom.id);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-    } else {
-      setErrorMsg(res.error || '경매 시작 실패');
+    try {
+      const res = await startAuctionGameAction(currentRoom.id);
+      if (res.success && res.room) {
+        applyRoomMutation(res.room);
+      } else {
+        setErrorMsg(res.error || '경매 시작 실패');
+      }
+    } catch {
+      setErrorMsg('경매 시작 요청 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 팀: 입찰 제출
@@ -269,13 +327,18 @@ export default function AuctionGame({ currentUser }: AuctionGameProps) {
     }
     setLoading(true);
     setErrorMsg('');
-    const res = await submitTeamBidAction(currentRoom.id, teamNum, amount);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-    } else {
-      setErrorMsg(res.error || '입찰 실패');
+    try {
+      const res = await submitTeamBidAction(currentRoom.id, teamNum, amount);
+      if (res.success && res.room) {
+        applyRoomMutation(res.room);
+      } else {
+        setErrorMsg(res.error || '입찰 실패');
+      }
+    } catch {
+      setErrorMsg('입찰 제출 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 관리자: 입찰 마감 및 금액 공개
@@ -283,13 +346,18 @@ export default function AuctionGame({ currentUser }: AuctionGameProps) {
     if (!currentRoom || !isAdmin) return;
     setLoading(true);
     setErrorMsg('');
-    const res = await revealBidsAction(currentRoom.id);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-    } else {
-      setErrorMsg(res.error || '입찰 공개 실패');
+    try {
+      const res = await revealBidsAction(currentRoom.id);
+      if (res.success && res.room) {
+        applyRoomMutation(res.room);
+      } else {
+        setErrorMsg(res.error || '입찰 공개 실패');
+      }
+    } catch {
+      setErrorMsg('입찰 공개 처리 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 팀: 동점 재입찰 제출
@@ -302,13 +370,18 @@ export default function AuctionGame({ currentUser }: AuctionGameProps) {
     }
     setLoading(true);
     setErrorMsg('');
-    const res = await submitRebidAction(currentRoom.id, teamNum, amount);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-    } else {
-      setErrorMsg(res.error || '재입찰 실패');
+    try {
+      const res = await submitRebidAction(currentRoom.id, teamNum, amount);
+      if (res.success && res.room) {
+        applyRoomMutation(res.room);
+      } else {
+        setErrorMsg(res.error || '재입찰 실패');
+      }
+    } catch {
+      setErrorMsg('재입찰 제출 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 관리자: 재입찰 마감 및 공개
@@ -316,13 +389,18 @@ export default function AuctionGame({ currentUser }: AuctionGameProps) {
     if (!currentRoom || !isAdmin) return;
     setLoading(true);
     setErrorMsg('');
-    const res = await revealRebidsAction(currentRoom.id);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-    } else {
-      setErrorMsg(res.error || '재입찰 공개 실패');
+    try {
+      const res = await revealRebidsAction(currentRoom.id);
+      if (res.success && res.room) {
+        applyRoomMutation(res.room);
+      } else {
+        setErrorMsg(res.error || '재입찰 공개 실패');
+      }
+    } catch {
+      setErrorMsg('재입찰 공개 처리 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 팀: 가위바위보 제출
@@ -330,26 +408,36 @@ export default function AuctionGame({ currentUser }: AuctionGameProps) {
     if (!currentRoom) return;
     setLoading(true);
     setErrorMsg('');
-    const res = await submitRPSChoiceAction(currentRoom.id, teamNum, choice);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-    } else {
-      setErrorMsg(res.error || '가위바위보 제출 실패');
+    try {
+      const res = await submitRPSChoiceAction(currentRoom.id, teamNum, choice);
+      if (res.success && res.room) {
+        applyRoomMutation(res.room);
+      } else {
+        setErrorMsg(res.error || '가위바위보 제출 실패');
+      }
+    } catch {
+      setErrorMsg('가위바위보 제출 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 관리자: 오프라인 가위바위보 승자 직접 지정
   const handleAdminSelectTieWinner = async (teamNum: number) => {
     if (!currentRoom || !isAdmin) return;
     setLoading(true);
-    const res = await adminSelectTieWinnerAction(currentRoom.id, teamNum);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-    } else {
-      setErrorMsg(res.error || '승자 지정 실패');
+    try {
+      const res = await adminSelectTieWinnerAction(currentRoom.id, teamNum);
+      if (res.success && res.room) {
+        applyRoomMutation(res.room);
+      } else {
+        setErrorMsg(res.error || '승자 지정 실패');
+      }
+    } catch {
+      setErrorMsg('승자 지정 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 특수 카드(운명의 동전 / 와일드카드) 효과 확정
@@ -357,13 +445,18 @@ export default function AuctionGame({ currentUser }: AuctionGameProps) {
     if (!currentRoom) return;
     setLoading(true);
     setErrorMsg('');
-    const res = await resolveSpecialCardAction(currentRoom.id, chosenWildType);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-    } else {
-      setErrorMsg(res.error || '특수 카드 처리 실패');
+    try {
+      const res = await resolveSpecialCardAction(currentRoom.id, chosenWildType);
+      if (res.success && res.room) {
+        applyRoomMutation(res.room);
+      } else {
+        setErrorMsg(res.error || '특수 카드 처리 실패');
+      }
+    } catch {
+      setErrorMsg('특수 카드 처리 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 관리자: 다음 라운드 카드로 이동
@@ -371,14 +464,19 @@ export default function AuctionGame({ currentUser }: AuctionGameProps) {
     if (!currentRoom || !isAdmin) return;
     setLoading(true);
     setErrorMsg('');
-    const res = await nextAuctionRoundAction(currentRoom.id);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-      setBidInput('0');
-    } else {
-      setErrorMsg(res.error || '다음 라운드 진행 실패');
+    try {
+      const res = await nextAuctionRoundAction(currentRoom.id);
+      if (res.success && res.room) {
+        applyRoomMutation(res.room);
+        setBidInput('0');
+      } else {
+        setErrorMsg(res.error || '다음 라운드 진행 실패');
+      }
+    } catch {
+      setErrorMsg('다음 라운드 진행 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 관리자: 즉시 최종 숫자 계산(카드 배치) 단계로 이동
@@ -386,11 +484,14 @@ export default function AuctionGame({ currentUser }: AuctionGameProps) {
     if (!currentRoom || !isAdmin) return;
     if (!confirm('경매를 종료하고 최종 숫자 계산(카드 순서 배치) 단계로 이동하시겠습니까?')) return;
     setLoading(true);
-    const res = await startArrangingPhaseAction(currentRoom.id);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
+    try {
+      const res = await startArrangingPhaseAction(currentRoom.id);
+      if (res.success && res.room) {
+        applyRoomMutation(res.room);
+      }
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 팀: 카드 순서 이동 (index <-> targetIndex)
@@ -407,14 +508,18 @@ export default function AuctionGame({ currentUser }: AuctionGameProps) {
     newCards.splice(toIdx, 0, moved);
 
     const orderedIds = newCards.map((c) => c.id);
-    const res = await updateTeamCardOrderAction(
-      currentRoom.id,
-      team.teamNumber,
-      orderedIds,
-      confirmFlag
-    );
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
+    try {
+      const res = await updateTeamCardOrderAction(
+        currentRoom.id,
+        team.teamNumber,
+        orderedIds,
+        confirmFlag
+      );
+      if (res.success && res.room) {
+        applyRoomMutation(res.room);
+      }
+    } catch {
+      setErrorMsg('카드 순서 변경 중 오류가 발생했습니다.');
     }
   };
 
@@ -422,12 +527,17 @@ export default function AuctionGame({ currentUser }: AuctionGameProps) {
   const handleConfirmCardOrder = async (team: AuctionTeamState) => {
     if (!currentRoom) return;
     setLoading(true);
-    const orderedIds = team.cards.map((c) => c.id);
-    const res = await updateTeamCardOrderAction(currentRoom.id, team.teamNumber, orderedIds, true);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
+    try {
+      const orderedIds = team.cards.map((c) => c.id);
+      const res = await updateTeamCardOrderAction(currentRoom.id, team.teamNumber, orderedIds, true);
+      if (res.success && res.room) {
+        applyRoomMutation(res.room);
+      }
+    } catch {
+      setErrorMsg('카드 순서 제출 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 관리자: 최종 결과 발표
@@ -435,11 +545,14 @@ export default function AuctionGame({ currentUser }: AuctionGameProps) {
     if (!currentRoom || !isAdmin) return;
     if (!confirm('모든 팀의 최종 점수와 순위를 발표하시겠습니까?')) return;
     setLoading(true);
-    const res = await finishAuctionGameAction(currentRoom.id);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
+    try {
+      const res = await finishAuctionGameAction(currentRoom.id);
+      if (res.success && res.room) {
+        applyRoomMutation(res.room);
+      }
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 관리자: 게임 리셋
@@ -447,12 +560,15 @@ export default function AuctionGame({ currentUser }: AuctionGameProps) {
     if (!currentRoom || !isAdmin) return;
     if (!confirm('게임을 초기화하고 처음(대기실)부터 다시 시작하시겠습니까?')) return;
     setLoading(true);
-    const res = await resetAuctionGameAction(currentRoom.id);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-      setBidInput('0');
+    try {
+      const res = await resetAuctionGameAction(currentRoom.id);
+      if (res.success && res.room) {
+        applyRoomMutation(res.room);
+        setBidInput('0');
+      }
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 현재 내 팀 객체 (관리자는 선택된 탭의 팀을 조작/점검 가능)

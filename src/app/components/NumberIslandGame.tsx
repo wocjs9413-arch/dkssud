@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import {
   createIslandRoomAction,
   getIslandRoomAction,
@@ -84,6 +84,7 @@ export default function NumberIslandGame({ currentUser }: NumberIslandGameProps)
   const [showRuleModal, setShowRuleModal] = useState(false);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const lastMutationAtRef = useRef<number>(0);
 
   const isAdmin = currentUser?.student_id === '10000';
 
@@ -123,36 +124,55 @@ export default function NumberIslandGame({ currentUser }: NumberIslandGameProps)
     }
   }, [isAdmin, currentRoom]);
 
-  // 1초 주기 실시간 방 상태 폴링
+  // 실시간 방 상태 폴링 (Route Handler로 비차단 동기화)
   useEffect(() => {
     if (!currentRoom?.room_code) return;
     const pid = getParticipantId();
+    const roomCode = currentRoom.room_code;
+    let cancelled = false;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
 
     const fetchRoomState = async () => {
-      const res = await getIslandRoomAction(currentRoom.room_code, pid);
-      if (res.success && res.room) {
-        setCurrentRoom(res.room);
-        setClockOffsetMs(res.room.serverNow - Date.now());
+      const reqStartedAt = Date.now();
+      try {
+        const res = await fetch(
+          `/api/game-poll?game=island&code=${encodeURIComponent(roomCode)}&playerId=${encodeURIComponent(pid)}`,
+          { cache: 'no-store' }
+        );
+        const json = await res.json();
+        if (cancelled) return;
+        if (json.success && json.room && reqStartedAt >= lastMutationAtRef.current) {
+          setCurrentRoom(json.room);
+          setClockOffsetMs(json.room.serverNow - Date.now());
 
-        if (res.players) {
-          setPlayers(res.players);
+          if (json.players) {
+            setPlayers(json.players);
 
-          if (!isAdmin) {
-            const mine = res.players.find((p) => p.student_id === pid);
-            if (mine) setMyPlayer(mine);
+            if (!isAdmin) {
+              const mine = json.players.find((p: IslandPlayer) => p.student_id === pid);
+              if (mine) setMyPlayer(mine);
+            }
+
+            setSelectedPlayerForView((prevView) => {
+              if (!prevView) return null;
+              return json.players?.find((p: IslandPlayer) => p.student_id === prevView.student_id) || prevView;
+            });
           }
-
-          setSelectedPlayerForView((prevView) => {
-            if (!prevView) return null;
-            return res.players?.find((p) => p.student_id === prevView.student_id) || prevView;
-          });
+        }
+      } catch {
+        // ignore transient polling error
+      } finally {
+        if (!cancelled) {
+          timerId = setTimeout(fetchRoomState, 1200);
         }
       }
     };
 
-    fetchRoomState();
-    const interval = setInterval(fetchRoomState, 1000);
-    return () => clearInterval(interval);
+    timerId = setTimeout(fetchRoomState, 1200);
+    return () => {
+      cancelled = true;
+      if (timerId) clearTimeout(timerId);
+    };
   }, [currentRoom?.room_code, isAdmin]);
 
   // 타일 이동 20초 타이머 업데이트
@@ -198,15 +218,21 @@ export default function NumberIslandGame({ currentUser }: NumberIslandGameProps)
     if (!currentUser || !isAdmin) return;
     setLoading(true);
     setErrorMsg('');
-    const res = await createIslandRoomAction(currentUser.student_id, eventModeOption);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-      setPlayers([]);
-      fetchAdminRoomList();
-    } else {
-      setErrorMsg(res.error || '방 생성에 실패했습니다.');
+    try {
+      const res = await createIslandRoomAction(currentUser.student_id, eventModeOption);
+      if (res.success && res.room) {
+        lastMutationAtRef.current = Date.now();
+        setCurrentRoom(res.room);
+        setPlayers([]);
+        fetchAdminRoomList();
+      } else {
+        setErrorMsg(res.error || '방 생성에 실패했습니다.');
+      }
+    } catch {
+      setErrorMsg('방 생성 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 관리자: 방 삭제
@@ -214,13 +240,16 @@ export default function NumberIslandGame({ currentUser }: NumberIslandGameProps)
     if (!currentUser || !isAdmin) return;
     if (!confirm(`넘버 아일랜드 방 [ ${roomCode} ]을(를) 삭제하시겠습니까?`)) return;
     setLoading(true);
-    const res = await deleteIslandRoomAction(currentUser.student_id, roomId);
-    if (res.success) {
-      fetchAdminRoomList();
-    } else {
-      alert(res.error || '방 삭제 실패');
+    try {
+      const res = await deleteIslandRoomAction(currentUser.student_id, roomId);
+      if (res.success) {
+        fetchAdminRoomList();
+      } else {
+        alert(res.error || '방 삭제 실패');
+      }
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 관리자: 방 입장
@@ -228,14 +257,20 @@ export default function NumberIslandGame({ currentUser }: NumberIslandGameProps)
     if (!currentUser || !isAdmin) return;
     setLoading(true);
     setErrorMsg('');
-    const res = await getIslandRoomAction(roomCode, currentUser.student_id);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-      setPlayers(res.players || []);
-    } else {
-      setErrorMsg(res.error || '방 정보를 불러올 수 없습니다.');
+    try {
+      const res = await getIslandRoomAction(roomCode, currentUser.student_id);
+      if (res.success && res.room) {
+        lastMutationAtRef.current = Date.now();
+        setCurrentRoom(res.room);
+        setPlayers(res.players || []);
+      } else {
+        setErrorMsg(res.error || '방 정보를 불러올 수 없습니다.');
+      }
+    } catch {
+      setErrorMsg('방 입장 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 학생: 방 참가
@@ -253,24 +288,28 @@ export default function NumberIslandGame({ currentUser }: NumberIslandGameProps)
 
     setLoading(true);
     setErrorMsg('');
+    try {
+      const pid = getParticipantId();
+      const getRes = await getIslandRoomAction(roomCodeInput.trim(), pid);
+      if (!getRes.success || !getRes.room) {
+        setErrorMsg(getRes.error || '존재하지 않는 방 코드입니다.');
+        return;
+      }
 
-    const pid = getParticipantId();
-    const getRes = await getIslandRoomAction(roomCodeInput.trim(), pid);
-    if (!getRes.success || !getRes.room) {
-      setErrorMsg(getRes.error || '존재하지 않는 방 코드입니다.');
+      const joinRes = await joinIslandPlayerAction(getRes.room.id, pid, nickname);
+      if (joinRes.success && joinRes.room) {
+        lastMutationAtRef.current = Date.now();
+        setCurrentRoom(joinRes.room);
+        if (joinRes.player) setMyPlayer(joinRes.player);
+        setPlayers(getRes.players || []);
+      } else {
+        setErrorMsg(joinRes.error || '방 참가에 실패했습니다.');
+      }
+    } catch {
+      setErrorMsg('방 참가 중 오류가 발생했습니다.');
+    } finally {
       setLoading(false);
-      return;
     }
-
-    const joinRes = await joinIslandPlayerAction(getRes.room.id, pid, nickname);
-    if (joinRes.success && joinRes.room) {
-      setCurrentRoom(joinRes.room);
-      if (joinRes.player) setMyPlayer(joinRes.player);
-      setPlayers(getRes.players || []);
-    } else {
-      setErrorMsg(joinRes.error || '방 참가에 실패했습니다.');
-    }
-    setLoading(false);
   };
 
   // 관리자: 게임 시작
@@ -278,13 +317,19 @@ export default function NumberIslandGame({ currentUser }: NumberIslandGameProps)
     if (!currentRoom || !isAdmin) return;
     setLoading(true);
     setErrorMsg('');
-    const res = await startIslandGameAction(currentRoom.id, eventModeOption);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-    } else {
-      setErrorMsg(res.error || '게임 시작 실패');
+    try {
+      const res = await startIslandGameAction(currentRoom.id, eventModeOption);
+      if (res.success && res.room) {
+        lastMutationAtRef.current = Date.now();
+        setCurrentRoom(res.room);
+      } else {
+        setErrorMsg(res.error || '게임 시작 실패');
+      }
+    } catch {
+      setErrorMsg('게임 시작 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 관리자: 다음 라운드 / 게임 종료
@@ -306,26 +351,38 @@ export default function NumberIslandGame({ currentUser }: NumberIslandGameProps)
 
     setLoading(true);
     setErrorMsg('');
-    const res = await nextIslandRoundAction(currentRoom.id);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-    } else {
-      setErrorMsg(res.error || '다음 라운드 진행 실패');
+    try {
+      const res = await nextIslandRoundAction(currentRoom.id);
+      if (res.success && res.room) {
+        lastMutationAtRef.current = Date.now();
+        setCurrentRoom(res.room);
+      } else {
+        setErrorMsg(res.error || '다음 라운드 진행 실패');
+      }
+    } catch {
+      setErrorMsg('다음 라운드 진행 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 관리자: 일시정지 / 재개
   const handleTogglePause = async () => {
     if (!currentRoom || !isAdmin) return;
     setLoading(true);
-    const res = await togglePauseIslandRoomAction(currentRoom.id);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-    } else {
-      setErrorMsg(res.error || '일시정지 전환 실패');
+    try {
+      const res = await togglePauseIslandRoomAction(currentRoom.id);
+      if (res.success && res.room) {
+        lastMutationAtRef.current = Date.now();
+        setCurrentRoom(res.room);
+      } else {
+        setErrorMsg(res.error || '일시정지 전환 실패');
+      }
+    } catch {
+      setErrorMsg('일시정지 전환 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 관리자: 리셋
@@ -333,15 +390,21 @@ export default function NumberIslandGame({ currentUser }: NumberIslandGameProps)
     if (!currentRoom || !isAdmin) return;
     if (!confirm('게임을 초기화하고 처음(대기실)부터 다시 시작하시겠습니까?')) return;
     setLoading(true);
-    const res = await resetIslandRoomAction(currentRoom.id);
-    if (res.success && res.room) {
-      setCurrentRoom(res.room);
-      setSelectedPlayerForView(null);
-      setMyPlayer(null);
-    } else {
-      setErrorMsg(res.error || '리셋 실패');
+    try {
+      const res = await resetIslandRoomAction(currentRoom.id);
+      if (res.success && res.room) {
+        lastMutationAtRef.current = Date.now();
+        setCurrentRoom(res.room);
+        setSelectedPlayerForView(null);
+        setMyPlayer(null);
+      } else {
+        setErrorMsg(res.error || '리셋 실패');
+      }
+    } catch {
+      setErrorMsg('리셋 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 현재 라운드 정보 계산
@@ -393,15 +456,21 @@ export default function NumberIslandGame({ currentUser }: NumberIslandGameProps)
 
     setLoading(true);
     setErrorMsg('');
-    const pid = getParticipantId();
-    const res = await placeIslandTileAction(currentRoom.id, pid, slotIdx);
-    if (res.success && res.player) {
-      setMyPlayer(res.player);
-      setSelectedSlotIndex(null);
-    } else {
-      setErrorMsg(res.error || '숫자 배치 실패');
+    try {
+      const pid = getParticipantId();
+      const res = await placeIslandTileAction(currentRoom.id, pid, slotIdx);
+      if (res.success && res.player) {
+        lastMutationAtRef.current = Date.now();
+        setMyPlayer(res.player);
+        setSelectedSlotIndex(null);
+      } else {
+        setErrorMsg(res.error || '숫자 배치 실패');
+      }
+    } catch {
+      setErrorMsg('숫자 배치 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 학생: 타일 이동 확정
@@ -409,30 +478,42 @@ export default function NumberIslandGame({ currentUser }: NumberIslandGameProps)
     if (!currentRoom || !myPlayer || moveFromIndex === null || moveToIndex === null) return;
     setLoading(true);
     setErrorMsg('');
-    const pid = getParticipantId();
-    const res = await moveIslandTileAction(currentRoom.id, pid, moveFromIndex, moveToIndex);
-    if (res.success && res.player) {
-      setMyPlayer(res.player);
-      setMoveFromIndex(null);
-      setMoveToIndex(null);
-    } else {
-      setErrorMsg(res.error || '타일 이동 실패');
+    try {
+      const pid = getParticipantId();
+      const res = await moveIslandTileAction(currentRoom.id, pid, moveFromIndex, moveToIndex);
+      if (res.success && res.player) {
+        lastMutationAtRef.current = Date.now();
+        setMyPlayer(res.player);
+        setMoveFromIndex(null);
+        setMoveToIndex(null);
+      } else {
+        setErrorMsg(res.error || '타일 이동 실패');
+      }
+    } catch {
+      setErrorMsg('타일 이동 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 학생: 타일 이동 건너뛰기
   const handleSkipTileMove = async () => {
     if (!currentRoom || !myPlayer) return;
     setLoading(true);
-    const pid = getParticipantId();
-    const res = await skipIslandTileMoveAction(currentRoom.id, pid);
-    if (res.success && res.player) {
-      setMyPlayer(res.player);
-      setMoveFromIndex(null);
-      setMoveToIndex(null);
+    try {
+      const pid = getParticipantId();
+      const res = await skipIslandTileMoveAction(currentRoom.id, pid);
+      if (res.success && res.player) {
+        lastMutationAtRef.current = Date.now();
+        setMyPlayer(res.player);
+        setMoveFromIndex(null);
+        setMoveToIndex(null);
+      }
+    } catch {
+      setErrorMsg('건너뛰기 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 공동 순위를 포함한 순위표 계산

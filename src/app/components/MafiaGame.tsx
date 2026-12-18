@@ -18,6 +18,7 @@ import {
   MAFIA_MIN_PLAYERS,
   MAFIA_MAX_PLAYERS,
   ROLE_INFO,
+  getMafiaRoleBreakdown,
 } from '@/app/mafia_constants';
 import { StudentUser } from '@/app/actions';
 import {
@@ -801,9 +802,20 @@ export default function MafiaGame({ currentUser }: MafiaGameProps) {
               </h3>
 
               {currentRoom.phase === 'waiting' && (
-                <span className="text-xs text-amber-700 font-bold bg-amber-50 px-3 py-1 rounded-full">
-                  👑 입장 순서대로 가장 먼저 남은 사람이 방장을 맡습니다
-                </span>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs text-amber-700 font-bold bg-amber-50 px-3 py-1 rounded-full">
+                    👑 입장 순서대로 가장 먼저 남은 사람이 방장을 맡습니다
+                  </span>
+                  {(() => {
+                    const targetCount = Math.max(MAFIA_MIN_PLAYERS, currentRoom.players.length);
+                    const b = getMafiaRoleBreakdown(targetCount);
+                    return (
+                      <span className="text-xs text-indigo-700 font-bold bg-indigo-50 px-3 py-1 rounded-full">
+                        {targetCount}명 기준 직업: 🔫마피아 {b.mafia} · 🕵️경찰 {b.police} · 💉의사 {b.doctor} · 🧑‍🌾시민 {b.citizen}
+                      </span>
+                    );
+                  })()}
+                </div>
               )}
 
               {currentRoom.phase === 'day_vote' && me?.isAlive && (
@@ -1066,7 +1078,15 @@ export default function MafiaGame({ currentUser }: MafiaGameProps) {
                 </ul>
               </div>
               <div>
-                <h4 className="font-black text-base text-indigo-700 mb-1">3. 승리 조건</h4>
+                <h4 className="font-black text-base text-indigo-700 mb-1">3. 인원별 직업 비율 (마피아·경찰·의사 최소 1명)</h4>
+                <ul className="list-disc list-inside space-y-1">
+                  <li><strong>3~5명:</strong> 마피아 1 · 경찰 1 · 의사 1 · 시민 0~2</li>
+                  <li><strong>6~10명:</strong> 마피아 2 · 경찰 1 · 의사 1 · 시민 2~6</li>
+                  <li><strong>11~16명:</strong> 마피아 3 · 경찰 1 · 의사 1 · 시민 6~11</li>
+                </ul>
+              </div>
+              <div>
+                <h4 className="font-black text-base text-indigo-700 mb-1">4. 승리 조건</h4>
                 <ul className="list-disc list-inside space-y-1">
                   <li><strong>시민 팀 승리:</strong> 모든 마피아를 투표로 처형하면 승리!</li>
                   <li><strong>마피아 팀 승리:</strong> 살아있는 마피아 수가 시민 팀 수와 같거나 많아지면 승리!</li>

@@ -56,24 +56,37 @@ export const ROLE_INFO: Record<
 };
 
 /**
+ * 인원 수에 따른 직업 인원 수를 반환합니다.
+ * 마피아, 경찰, 의사는 최소 1명 이상 배정됩니다.
+ */
+export function getMafiaRoleBreakdown(playerCount: number): {
+  mafia: number;
+  police: number;
+  doctor: number;
+  citizen: number;
+} {
+  let mafia = 1;
+  if (playerCount >= 6 && playerCount <= 10) mafia = 2;
+  else if (playerCount >= 11) mafia = 3;
+
+  const police = 1;
+  const doctor = 1;
+  const citizen = Math.max(0, playerCount - mafia - police - doctor);
+
+  return { mafia, police, doctor, citizen };
+}
+
+/**
  * 참가 인원 수에 맞춰 마피아/경찰/의사/시민 역할을 생성하고 무작위로 섞습니다.
  */
 export function assignMafiaRoles(playerCount: number): MafiaRole[] {
+  const { mafia, police, doctor, citizen } = getMafiaRoleBreakdown(playerCount);
   const roles: MafiaRole[] = [];
 
-  let mafiaCount = 1;
-  if (playerCount >= 6 && playerCount <= 10) mafiaCount = 2;
-  else if (playerCount >= 11) mafiaCount = 3;
-
-  for (let i = 0; i < mafiaCount; i++) roles.push('mafia');
-  roles.push('police');
-  if (playerCount >= 4) {
-    roles.push('doctor');
-  }
-
-  while (roles.length < playerCount) {
-    roles.push('citizen');
-  }
+  for (let i = 0; i < mafia; i++) roles.push('mafia');
+  for (let i = 0; i < police; i++) roles.push('police');
+  for (let i = 0; i < doctor; i++) roles.push('doctor');
+  for (let i = 0; i < citizen; i++) roles.push('citizen');
 
   // Fisher-Yates 셔플
   for (let i = roles.length - 1; i > 0; i--) {
